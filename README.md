@@ -1,62 +1,83 @@
 # AI Model Gateway
 
-A FastAPI gateway for text chat completions with an OpenAI primary and Anthropic fallback. It supports streamed responses, tenant API keys, rate and budget limits, opt-in semantic caching, and a Prometheus/Grafana dashboard.
+One API for OpenAI and Anthropic. Send chat requests to the gateway and it tries OpenAI first. If OpenAI is unavailable before a response starts, the gateway can retry with Anthropic.
 
-## Run locally
+## What it does
 
-Requires Docker with Compose. The demo uses deterministic upstream HTTP fixtures and needs no provider credentials.
+- Streams responses as the model generates them.
+- Gives each tenant its own API keys, request limit, and spending limit.
+- Can reuse answers for similar prompts when caching is enabled.
+- Tracks latency, errors, and provider switches with Prometheus and Grafana.
 
-```sh
+## Try it locally
+
+You need Docker with Compose. The demo uses simulated providers, so you can run it without an OpenAI or Anthropic key.
+
+**1. Start the demo**
+
+```bash
 cp .env.example .env
 docker compose --profile demo up --build -d
+```
+
+**2. Create a demo API key**
+
+```bash
 docker compose exec gateway python -m gateway.admin tenant demo --budget 100000000000 --rpm 6000
 docker compose exec gateway python -m gateway.admin issue demo
-read -rs GATEWAY_KEY
+```
+
+This sets a demo spending limit of $100 and a limit of 6,000 requests per minute. Copy the key printed by the second command. Paste it when prompted below.
+
+```bash
+read -rsp "Gateway API key: " GATEWAY_KEY
+printf '\n'
 export GATEWAY_KEY
 ```
 
-Paste the issued gateway key after `read`. The budget is in nanodollars, so `100000000000` is $100 of gateway-accounted spend.
+**3. Send a chat request**
 
-```sh
-curl -fsS http://localhost:3000/healthz
-curl -fsSN http://localhost:3000/v1/chat/completions \
-  -H "Authorization: Bearer $GATEWAY_KEY" -H 'Content-Type: application/json' \
-  -d '{"model":"gateway-chat","messages":[{"role":"user","content":"Explain DNS briefly"}],"stream":true}'
+```bash
+curl -fsS http://localhost:3000/v1/chat/completions \
+  -H "Authorization: Bearer $GATEWAY_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gateway-chat","messages":[{"role":"user","content":"What is DNS?"}]}'
 ```
 
-FastAPI docs are at [localhost:3000/docs](http://localhost:3000/docs) and Grafana is at [localhost:3001](http://localhost:3001) with user `admin` and local default password `gateway-local`. Set `GRAFANA_ADMIN_PASSWORD` to override it. The default Compose services are for local development. The gateway and Grafana bind to loopback, and PostgreSQL and Redis are internal to the Compose network.
+Add `"stream": true` to the JSON body and use `curl -fsSN` to see a streamed response. You can also try the API in [Swagger UI](http://localhost:3000/docs).
 
-### Tenant and key controls
+[Grafana](http://localhost:3001) shows gateway metrics. For the local demo, use `admin` and `gateway-local`. Set `GRAFANA_ADMIN_PASSWORD` to choose a different password.
 
-```sh
-docker compose exec gateway python -m gateway.admin tenant TENANT --budget NANODOLLARS --rpm REQUESTS_PER_MINUTE
-docker compose exec gateway python -m gateway.admin issue TENANT
-docker compose exec gateway python -m gateway.admin revoke KEY_ID
-docker compose exec gateway python -m gateway.admin recover
-```
+## Run the checks
 
-Creating or updating a tenant sets its lifetime spend limit and per-minute quota. Issuing a key prints its secret once. Revocation blocks subsequent requests. Requests already admitted can finish.
-
-### Cache and streaming
-
-Set `X-Semantic-Cache: allow` for opt-in cache evaluation on non-streaming requests. Requests must have one user message, zero temperature, and match the demo cache’s supported intent and topic scope. The cache uses local synonym-normalized features and Redis vector search. Inspect the `X-Cache` response header for `HIT`, `MISS` or `BYPASS`.
-
-A healthy stream ends with `data: [DONE]`. If a provider fails after emitting content, the gateway sends an SSE JSON error frame and ends the response. Clients should treat an error frame or EOF without `[DONE]` as an incomplete response.
-
-## Verification
-
-```sh
+```bash
 docker compose --profile test run --rm --build tests
 docker compose --profile test run --rm tests python -m bench.cache_eval
+```
+
+With the demo running and `GATEWAY_KEY` exported, you can test normal traffic and a simulated OpenAI outage.
+
+```bash
 PROFILE=healthy docker compose --profile load run --rm k6
 PROFILE=degraded docker compose --profile load run --rm k6
 ```
 
-The k6 scenarios expect the demo upstreams and the exported gateway key. Run against an isolated demo tenant with enough spend and request quota. See [measured results](docs/results.md) and the [request state machine](docs/design.md).
+See [test and benchmark results](docs/results.md) and [how routing, budgets, and caching work](docs/design.md).
 
-For live smoke tests, configure `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`, remove the demo API base overrides and start the gateway with `docker compose up --build -d`. The optional smoke script calls both providers directly through the same adapters and can incur model charges.
+<details>
+<summary>Manage keys, try caching, or connect real providers</summary>
 
-```sh
-docker compose --profile test run --rm \
+Issue another key with `python -m gateway.admin issue TENANT` or revoke one with `python -m gateway.admin revoke KEY_ID`. Run these commands inside the gateway container with `docker compose exec gateway`. Budget values are in nanodollars, with 1,000,000,000 equal to $1.
+
+To try caching, add `X-Semantic-Cache: allow` to a non-streaming request and send an eligible prompt such as “Explain DNS briefly.” Then try “Describe DNS briefly” with the same key and settings. Check the `X-Cache` response header for a hit. Only a small set of demo topics and prompt types are eligible.
+
+A complete stream ends with `data: [DONE]`. Treat an error frame or a stream that closes before that marker as an incomplete response.
+
+For real providers, set `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` in `.env`, remove `PRIMARY_API_BASE` and `FALLBACK_API_BASE`, then run `docker compose up --build -d`. To run the optional live smoke tests, export both keys in your shell first. These requests can incur provider charges.
+
+```bash
+docker compose --profile test run --rm --build \
   -e OPENAI_API_KEY -e ANTHROPIC_API_KEY tests python -m bench.live_smoke
 ```
+
+</details>
