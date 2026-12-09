@@ -94,8 +94,18 @@ class SemanticCache:
         if b"payload" not in fields:
             CACHE.labels("miss").inc()
             return None
+        try:
+            payload = json.loads(fields[b"payload"])
+            message = payload["choices"][0]["message"]
+            if not isinstance(message["content"], str):
+                raise ValueError("Cached completion must contain text")
+        except (ValueError, TypeError, KeyError, IndexError):
+            # A stale or damaged entry should not make a healthy provider
+            # unavailable. Successful primary responses replace the entry.
+            CACHE.labels("error").inc()
+            return None
         CACHE.labels("hit").inc()
-        return json.loads(fields[b"payload"])
+        return payload
 
     async def put(self, prepared, payload):
         scope, vector = prepared

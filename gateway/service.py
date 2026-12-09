@@ -31,6 +31,7 @@ class Exchange:
         self.token = token
         self.cache_enabled = cache_enabled
         self.id = uuid.uuid4()
+        self.created = int(time.time())
         self.started = get_running_loop().time()
         self.deadline = self.started + settings.deadline
         self.committed = False
@@ -86,7 +87,7 @@ class Exchange:
                 cached = await self.cache.get(prepared)
                 if cached is not None:
                     self.result = "cache_hit"
-                    cached.update(id=f"chatcmpl-{self.id}", created=int(time.time()))
+                    cached.update(id=f"chatcmpl-{self.id}", created=self.created)
                     await self.respond(scope, receive, send, 200, cached, {"x-cache": "HIT"})
                     return
             except RedisError:
@@ -130,7 +131,7 @@ class Exchange:
             if self.request.stream:
                 await send({"type": "http.response.body", "body": b"data: [DONE]\n\n"})
             else:
-                data.update(id=f"chatcmpl-{self.id}", model=self.request.model, created=int(time.time()))
+                data.update(id=f"chatcmpl-{self.id}", model=self.request.model, created=self.created)
                 if prepared is not None and index == 0 and data["choices"][0].get("finish_reason") == "stop":
                     try:
                         await self.cache.put(prepared, {**data, "usage": {
@@ -188,7 +189,7 @@ class Exchange:
 
     async def send_chunk(self, send, data):
         data.update(id=f"chatcmpl-{self.id}", model=self.request.model,
-                    object="chat.completion.chunk", created=int(time.time()))
+                    object="chat.completion.chunk", created=self.created)
         await send({"type": "http.response.body", "body": encode_sse(data), "more_body": True})
 
     async def handle_failure(self, failure, scope, receive, send):
